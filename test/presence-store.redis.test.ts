@@ -3,7 +3,7 @@ import { AddressInfo } from "net";
 import jwt from "jsonwebtoken";
 import { createAdapter } from "@socket.io/redis-adapter";
 import { io as connectClient, Socket } from "socket.io-client";
-import { createAdapterClients, AdapterClients } from "../src/adapter-clients";
+import { AdapterClients, createAdapterClients } from "../src/adapter-clients";
 import { createApp } from "../src/app";
 import { PresenceSocket, SOCKET_PATH } from "../src/presence-socket";
 import { RedisPresenceStore } from "../src/presence-store";
@@ -13,9 +13,10 @@ import { RedisPresenceStore } from "../src/presence-store";
 const url = process.env.PRESENCE_TEST_REDIS_URL;
 const describeRedis = url ? describe : describe.skip;
 
+const uid = (n: number) => `00000000-0000-4000-8000-${Date.now().toString().slice(-6)}${String(n).padStart(6, "0")}`;
+
 describeRedis("RedisPresenceStore (contra Redis real)", () => {
   let store: RedisPresenceStore;
-  const user = `00000000-0000-4000-8000-${Date.now().toString().padStart(12, "0").slice(-12)}`;
 
   beforeAll(() => {
     store = new RedisPresenceStore(url);
@@ -25,15 +26,48 @@ describeRedis("RedisPresenceStore (contra Redis real)", () => {
     await store.close();
   });
 
-  it("cuenta conexiones y clampa en cero", async () => {
-    expect(await store.getConnections([user])).toEqual({ [user]: 0 });
+  it("cuenta conexiones, clampa en cero y mantiene el conjunto de activos", async () => {
+    const user = uid(1);
+    expect((await store.readStates([user]))[user].connections).toBe(0);
     expect(await store.connect(user)).toBe(1);
     expect(await store.connect(user)).toBe(2);
-    expect(await store.getConnections([user])).toEqual({ [user]: 2 });
+    expect(await store.listActive()).toContain(user);
     expect(await store.disconnect(user)).toBe(1);
     expect(await store.disconnect(user)).toBe(0);
     expect(await store.disconnect(user)).toBe(0);
-    expect(await store.getConnections([user])).toEqual({ [user]: 0 });
+    expect((await store.readStates([user]))[user].connections).toBe(0);
+    expect(await store.listActive()).not.toContain(user);
+  });
+
+  it("CA2: marca inactivo una sola vez y touch lo devuelve a activo", async () => {
+    const user = uid(2);
+    await store.connect(user);
+    await store.touch(user, 1000);
+
+    expect(await store.markIdleIfInactive(user, 500)).toBe(false);
+    expect(await store.markIdleIfInactive(user, 2000)).toBe(true);
+    expect(await store.markIdleIfInactive(user, 2000)).toBe(false);
+    expect((await store.readStates([user]))[user].idle).toBe(true);
+
+    await store.touch(user, 3000);
+    expect((await store.readStates([user]))[user].idle).toBe(false);
+    await store.disconnect(user);
+  });
+
+  it("CA3: la elección manual se limpia al cerrar la última conexión", async () => {
+    const user = uid(3);
+    await store.connect(user);
+    await store.setManual(user, "dnd");
+    expect((await store.readStates([user]))[user].manual).toBe("dnd");
+    await store.disconnect(user);
+    expect((await store.readStates([user]))[user].manual).toBeNull();
+  });
+
+  it("swapPublished devuelve el valor anterior de forma atomica", async () => {
+    const user = uid(4);
+    expect(await store.swapPublished(user, "online")).toBeNull();
+    expect(await store.swapPublished(user, "idle")).toBe("online");
+    expect(await store.swapPublished(user, "idle")).toBe("idle");
   });
 
   it("ping responde", async () => {
@@ -41,10 +75,10 @@ describeRedis("RedisPresenceStore (contra Redis real)", () => {
   });
 });
 
-describeRedis("CA1 multi-instancia (dos servidores con redis-adapter)", () => {
+describeRedis("CA1/CA2/CA3 multi-instancia (dos servidores con redis-adapter)", () => {
   const token = (sub: string) => jwt.sign({ sub, rol: "user", type: "access" }, "test-secret");
-  const WATCHER = "00000000-0000-4000-8000-0000000000bb";
-  const WATCHED_USER = "00000000-0000-4000-8000-0000000000cc";
+  const WATCHER = uid(10);
+  const WATCHED_USER = uid(11);
   const servers: http.Server[] = [];
   const sockets: PresenceSocket[] = [];
   const adapters: AdapterClients[] = [];
@@ -95,7 +129,7 @@ describeRedis("CA1 multi-instancia (dos servidores con redis-adapter)", () => {
     for (const s of stores) await s.close();
   });
 
-  it("un delta online originado en la instancia B llega al suscriptor de la instancia A", async () => {
+  it("CA1: un delta online originado en la instancia B llega al suscriptor de la instancia A", async () => {
     const watcher = await connect(urlA, WATCHER);
     const ack = await new Promise<{ users: Record<string, string> }>((res) =>
       watcher.emit("presence:subscribe", { userIds: [WATCHED_USER] }, res),
@@ -106,5 +140,16 @@ describeRedis("CA1 multi-instancia (dos servidores con redis-adapter)", () => {
     await connect(urlB, WATCHED_USER);
 
     expect(await online).toMatchObject({ userId: WATCHED_USER, status: "online" });
+  });
+
+  it("CA3: el set-status dnd de la instancia B llega a la instancia A", async () => {
+    const watcher = await connect(urlA, WATCHER);
+    const bob = await connect(urlB, WATCHED_USER);
+    await new Promise<void>((res) => watcher.emit("presence:subscribe", { userIds: [WATCHED_USER] }, () => res()));
+
+    const dnd = new Promise<Record<string, unknown>>((res) => watcher.once("presence:changed", res));
+    await new Promise((res) => bob.emit("presence:set-status", { status: "dnd" }, res));
+
+    expect(await dnd).toMatchObject({ userId: WATCHED_USER, status: "dnd" });
   });
 });

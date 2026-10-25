@@ -2,7 +2,7 @@ import type { Server as HttpServer } from "http";
 import { Server as IOServer, Socket } from "socket.io";
 import { verifyAccessToken } from "./auth";
 import { config } from "./config";
-import { PresenceStatus, statusFor, UUID_RE, watchRoom } from "./domain";
+import { PresenceStatus, STATUS_CHOICES, StatusChoice, UUID_RE, visibleStatus, watchRoom } from "./domain";
 import { loggerFor } from "./logger";
 import { tokensMatch } from "./internal-auth";
 import type { PresenceStore } from "./presence-store";
@@ -23,16 +23,33 @@ export interface PresenceChangedEvent {
   occurredAt: string;
 }
 
+export interface PresenceSocketOptions {
+  //Reloj inyectable para tests.
+  now?: () => number;
+  idleTimeoutMs?: number;
+}
+
 //Protocolo "snapshot + deltas":
-//cliente -> presence:subscribe {userIds}   (ack = snapshot)
+//cliente -> presence:subscribe {userIds}        (ack = snapshot)
 //cliente -> presence:unsubscribe {userIds}
-//servidor -> presence:changed {userId, status, occurredAt}  (deltas)
-//Conectarse al socket marca "en linea" al usuario (CA1); cuando cierra su ultima
-//conexion, el delta "offline" avisa a quienes lo miran (CA4).
+//cliente -> presence:activity                   (heartbeat de actividad, CA2)
+//cliente -> presence:set-status {status}        (auto | dnd | invisible, CA3)
+//servidor -> presence:changed {userId, status, occurredAt}  (deltas, solo si cambia)
+//
+//Toda mutacion recalcula el estado visible con visibleStatus() y publica un delta
+//unicamente si cambio respecto del ultimo publicado.
 export class PresenceSocket {
   private io: IOServer | null = null;
+  private sweepTimer: NodeJS.Timeout | null = null;
+  //Trabajo en curso (conexiones, desconexiones, sweeps): close() espera a que termine.
+  private readonly pending = new Set<Promise<unknown>>();
+  private readonly now: () => number;
+  private readonly idleTimeoutMs: number;
 
-  constructor(private readonly store: PresenceStore) {}
+  constructor(private readonly store: PresenceStore, options: PresenceSocketOptions = {}) {
+    this.now = options.now ?? Date.now;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? config.presence.idleTimeoutMs;
+  }
 
   async attach(httpServer: HttpServer, adapter?: Parameters<IOServer["adapter"]>[0]): Promise<IOServer> {
     const io = new IOServer(httpServer, {
@@ -66,13 +83,42 @@ export class PresenceSocket {
     return io;
   }
 
+  //CA2: revisa periodicamente quien supero el umbral de inactividad. Corre en
+  //todas las instancias: la transicion es atomica, asi que solo una publica el delta.
+  startIdleSweeper(intervalMs: number): void {
+    if (this.sweepTimer) return;
+    this.sweepTimer = setInterval(() => {
+      this.track(this.sweepIdle().catch((err) => log.error({ err }, "fallo el sweeper de inactividad")));
+    }, intervalMs);
+    this.sweepTimer.unref();
+  }
+
+  async sweepIdle(): Promise<void> {
+    const cutoff = this.now() - this.idleTimeoutMs;
+    const ids = await this.store.listActive();
+    const states = await this.store.readStates(ids);
+    for (const id of ids) {
+      try {
+        if ((states[id]?.connections ?? 0) === 0) {
+          //Obsoleto (la instancia murio sin cerrar sus conexiones): se corrige.
+          await this.store.forgetActive(id);
+          await this.refresh(id);
+        } else if (await this.store.markIdleIfInactive(id, cutoff)) {
+          await this.refresh(id);
+        }
+      } catch (err) {
+        log.error({ err, userId: id }, "no se pudo revisar la inactividad");
+      }
+    }
+  }
+
   private onConnection(socket: Socket): void {
     const userId = socket.data.userId as string;
     log.debug({ socketId: socket.id }, "cliente de presencia conectado");
-    void this.markConnected(userId);
+    this.track(this.markConnected(userId));
 
     socket.on("presence:subscribe", (msg: unknown, ack?: (res: SubscribeAck | { error: string }) => void) => {
-      void this.subscribe(socket, msg, typeof ack === "function" ? ack : () => undefined);
+      this.track(this.subscribe(socket, msg, typeof ack === "function" ? ack : () => undefined));
     });
 
     socket.on("presence:unsubscribe", (msg: unknown, ack?: () => void) => {
@@ -81,9 +127,25 @@ export class PresenceSocket {
       if (typeof ack === "function") ack();
     });
 
-    socket.on("disconnect", () => {
-      void this.markDisconnected(userId);
+    socket.on("presence:activity", () => {
+      this.track(this.markActive(userId));
     });
+
+    socket.on("presence:set-status", (msg: unknown, ack?: (res: { status: StatusChoice } | { error: string }) => void) => {
+      this.track(this.setStatus(userId, msg, typeof ack === "function" ? ack : () => undefined));
+    });
+
+    socket.on("disconnect", () => {
+      this.track(this.markDisconnected(userId));
+    });
+  }
+
+  private track(work: Promise<unknown>): void {
+    this.pending.add(work);
+    work.then(
+      () => this.pending.delete(work),
+      () => this.pending.delete(work),
+    );
   }
 
   private async subscribe(
@@ -103,10 +165,10 @@ export class PresenceSocket {
     const userIds = [...new Set(ids as string[])];
 
     try {
-      const counts = await this.store.getConnections(userIds);
+      const states = await this.store.readStates(userIds);
       for (const id of userIds) await socket.join(watchRoom(id));
       const users: Record<string, PresenceStatus> = {};
-      for (const id of userIds) users[id] = statusFor(counts[id] ?? 0);
+      for (const id of userIds) users[id] = visibleStatus(states[id] ?? { connections: 0, manual: null, idle: false });
       reply({ users });
     } catch (err) {
       log.error({ err }, "no se pudo leer la presencia");
@@ -114,10 +176,29 @@ export class PresenceSocket {
     }
   }
 
+  private async setStatus(
+    userId: string,
+    msg: unknown,
+    reply: (res: { status: StatusChoice } | { error: string }) => void,
+  ): Promise<void> {
+    const choice = (msg as { status?: unknown } | null)?.status;
+    if (!STATUS_CHOICES.includes(choice as StatusChoice)) return reply({ error: "status inválido" });
+    const status = choice as StatusChoice;
+    try {
+      await this.store.setManual(userId, status === "auto" ? null : status);
+      await this.refresh(userId);
+      reply({ status });
+    } catch (err) {
+      log.error({ err, userId }, "no se pudo cambiar el estado");
+      reply({ error: "presencia no disponible" });
+    }
+  }
+
   private async markConnected(userId: string): Promise<void> {
     try {
-      const connections = await this.store.connect(userId);
-      if (connections === 1) this.emitChange(userId, "online");
+      await this.store.connect(userId);
+      await this.store.touch(userId, this.now());
+      await this.refresh(userId);
     } catch (err) {
       log.error({ err, userId }, "no se pudo registrar la conexion de presencia");
     }
@@ -125,11 +206,28 @@ export class PresenceSocket {
 
   private async markDisconnected(userId: string): Promise<void> {
     try {
-      const connections = await this.store.disconnect(userId);
-      if (connections === 0) this.emitChange(userId, "offline");
+      await this.store.disconnect(userId);
+      await this.refresh(userId);
     } catch (err) {
       log.error({ err, userId }, "no se pudo registrar la desconexion de presencia");
     }
+  }
+
+  private async markActive(userId: string): Promise<void> {
+    try {
+      await this.store.touch(userId, this.now());
+      await this.refresh(userId);
+    } catch (err) {
+      log.error({ err, userId }, "no se pudo registrar la actividad");
+    }
+  }
+
+  //Recalcula el estado visible y publica el delta solo si cambió.
+  private async refresh(userId: string): Promise<void> {
+    const states = await this.store.readStates([userId]);
+    const next = visibleStatus(states[userId]);
+    const prev = await this.store.swapPublished(userId, next);
+    if (prev !== next) this.emitChange(userId, next);
   }
 
   //Llega a todas las instancias gracias al redis-adapter: quien mira la presencia
@@ -140,6 +238,10 @@ export class PresenceSocket {
   }
 
   async close(): Promise<void> {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    this.sweepTimer = null;
+    //Cerrar el io dispara los 'disconnect': se espera su trabajo antes de soltar Redis.
     await this.io?.close();
+    await Promise.allSettled([...this.pending]);
   }
 }

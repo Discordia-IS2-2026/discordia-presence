@@ -35,5 +35,9 @@ export const config = {
     keyTtlSeconds: Number(process.env.PRESENCE_KEY_TTL_SECONDS ?? 86400),
     //Tope de userIds por suscripcion (la lista de miembros pagina de a 100).
     maxSubscribeIds: Number(process.env.PRESENCE_MAX_SUBSCRIBE_IDS ?? 500),
+    //CA2: sin actividad durante este tiempo, el usuario pasa a "ausente".
+    idleTimeoutMs: Number(process.env.PRESENCE_IDLE_TIMEOUT_MS ?? 300000),
+    //Cada cuanto el sweeper revisa quien superó el umbral.
+    sweepIntervalMs: Number(process.env.PRESENCE_SWEEP_INTERVAL_MS ?? 15000),
   },
 };

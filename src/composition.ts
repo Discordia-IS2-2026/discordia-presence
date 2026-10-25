@@ -1,6 +1,7 @@
 import type { Server as HttpServer } from "http";
 import { createAdapter } from "@socket.io/redis-adapter";
 import { AdapterClients, createAdapterClients } from "./adapter-clients";
+import { config } from "./config";
 import { loggerFor } from "./logger";
 import type { ReadinessCheck } from "./health";
 import { PresenceSocket } from "./presence-socket";
@@ -27,6 +28,7 @@ export function buildRuntime() {
       log.warn({ err }, "sin redis-adapter: la presencia funciona solo en esta instancia");
       await presenceSocket.attach(server);
     }
+    presenceSocket.startIdleSweeper(config.presence.sweepIntervalMs);
   };
 
   return {
