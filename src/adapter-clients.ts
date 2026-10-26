@@ -18,6 +18,15 @@ export async function createAdapterClients(url = config.redisUrl): Promise<Adapt
   const sub = pub.duplicate() as RedisClientType;
   sub.on("error", (err: Error) => log.error({ err }, "Redis sub client error"));
   await Promise.all([pub.connect(), sub.connect()]);
+
+  //El adapter publica sin esperar ni capturar la respuesta: si Redis cae, la promesa
+  //se rechaza sin nadie que la maneje y Node cierra el proceso. Se loguea en su lugar.
+  const publish = pub.publish.bind(pub);
+  pub.publish = ((...args: Parameters<typeof publish>) =>
+    publish(...args).catch((err: unknown) => {
+      log.error({ err }, "no se pudo publicar el delta entre instancias");
+      return 0;
+    })) as unknown as typeof pub.publish;
   return {
     pub,
     sub,
