@@ -2,7 +2,17 @@ import type { Server as HttpServer } from "http";
 import { Server as IOServer, Socket } from "socket.io";
 import { verifyAccessToken } from "./auth";
 import { config } from "./config";
-import { PresenceStatus, STATUS_CHOICES, StatusChoice, UUID_RE, visibleStatus, watchRoom } from "./domain";
+import {
+  activitySignature,
+  PresenceStatus,
+  showsActivity,
+  STATUS_CHOICES,
+  StatusChoice,
+  UserActivity,
+  UUID_RE,
+  visibleStatus,
+  watchRoom,
+} from "./domain";
 import { loggerFor } from "./logger";
 import { tokensMatch } from "./internal-auth";
 import type { PresenceStore } from "./presence-store";
@@ -15,11 +25,21 @@ export interface SubscribeAck {
   //Snapshot actual de cada usuario pedido: es la verdad a la que se aplican
   //los deltas posteriores (y la que repara lo perdido si se desconecto).
   users: Record<string, PresenceStatus>;
+  //Actividad visible en el snapshot. Opcional para que un cliente viejo que no
+  //la conoce siga funcionando (solo la ignora).
+  activities?: Record<string, UserActivity>;
 }
 
 export interface PresenceChangedEvent {
   userId: string;
   status: PresenceStatus;
+  occurredAt: string;
+}
+
+export interface PresenceActivityChangedEvent {
+  userId: string;
+  //null: dejo de escuchar (o quedo invisible/desconectado).
+  activity: UserActivity | null;
   occurredAt: string;
 }
 
@@ -35,6 +55,7 @@ export interface PresenceSocketOptions {
 //cliente -> presence:activity                   (heartbeat de actividad, CA2)
 //cliente -> presence:set-status {status}        (auto | dnd | invisible, CA3)
 //servidor -> presence:changed {userId, status, occurredAt}  (deltas, solo si cambia)
+//servidor -> presence:activity-changed {userId, activity, occurredAt} (si cambia)
 //
 //Toda mutacion recalcula el estado visible con visibleStatus() y publica un delta
 //unicamente si cambio respecto del ultimo publicado.
@@ -165,11 +186,21 @@ export class PresenceSocket {
     const userIds = [...new Set(ids as string[])];
 
     try {
-      const states = await this.store.readStates(userIds);
+      const [states, storedActivities] = await Promise.all([
+        this.store.readStates(userIds),
+        this.store.readActivities(userIds),
+      ]);
       for (const id of userIds) await socket.join(watchRoom(id));
       const users: Record<string, PresenceStatus> = {};
-      for (const id of userIds) users[id] = visibleStatus(states[id] ?? { connections: 0, manual: null, idle: false });
-      reply({ users });
+      const activities: Record<string, UserActivity> = {};
+      for (const id of userIds) {
+        const state = states[id] ?? { connections: 0, manual: null, idle: false };
+        const status = visibleStatus(state);
+        users[id] = status;
+        const activity = storedActivities[id];
+        if (activity && showsActivity(status)) activities[id] = activity;
+      }
+      reply({ users, activities });
     } catch (err) {
       log.error({ err }, "no se pudo leer la presencia");
       reply({ error: "presencia no disponible" });
@@ -206,7 +237,8 @@ export class PresenceSocket {
 
   private async markDisconnected(userId: string): Promise<void> {
     try {
-      await this.store.disconnect(userId);
+      const remaining = await this.store.disconnect(userId);
+      if (remaining === 0) await this.store.writeActivity(userId, null);
       await this.refresh(userId);
     } catch (err) {
       log.error({ err, userId }, "no se pudo registrar la desconexion de presencia");
@@ -228,6 +260,31 @@ export class PresenceSocket {
     const next = visibleStatus(states[userId]);
     const prev = await this.store.swapPublished(userId, next);
     if (prev !== next) this.emitChange(userId, next);
+    //La actividad acompana al estado: invisible/offline la ocultan, volver a un
+    //estado visible la muestra de nuevo sin esperar al proximo sondeo.
+    await this.syncActivityVisibility(userId, next);
+  }
+
+  //Publica la actividad que acaba de guardar el sondeo de Spotify.
+  async publishActivity(userId: string, activity: UserActivity | null): Promise<void> {
+    try {
+      await this.swapAndEmitActivity(userId, activity);
+    } catch (err) {
+      log.error({ err, userId }, "no se pudo publicar la actividad");
+    }
+  }
+
+  private async syncActivityVisibility(userId: string, status: PresenceStatus): Promise<void> {
+    const stored = await this.store.readActivity(userId);
+    await this.swapAndEmitActivity(userId, showsActivity(status) ? stored : null);
+  }
+
+  //Solo emite si la firma cambió: el sondeo corre cada 30 s y la misma cancion
+  //no debe generar un delta en cada vuelta.
+  private async swapAndEmitActivity(userId: string, activity: UserActivity | null): Promise<void> {
+    const signature = activity ? activitySignature(activity) : null;
+    const prev = await this.store.swapPublishedActivity(userId, signature);
+    if (prev !== signature) this.emitActivityChange(userId, activity);
   }
 
   //Llega a todas las instancias gracias al redis-adapter: quien mira la presencia
@@ -235,6 +292,15 @@ export class PresenceSocket {
   private emitChange(userId: string, status: PresenceStatus): void {
     const event: PresenceChangedEvent = { userId, status, occurredAt: new Date().toISOString() };
     this.io?.to(watchRoom(userId)).emit("presence:changed", event);
+  }
+
+  private emitActivityChange(userId: string, activity: UserActivity | null): void {
+    const event: PresenceActivityChangedEvent = {
+      userId,
+      activity,
+      occurredAt: new Date().toISOString(),
+    };
+    this.io?.to(watchRoom(userId)).emit("presence:activity-changed", event);
   }
 
   async close(): Promise<void> {

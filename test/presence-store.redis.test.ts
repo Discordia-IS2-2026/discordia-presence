@@ -70,6 +70,46 @@ describeRedis("RedisPresenceStore (contra Redis real)", () => {
     expect(await store.swapPublished(user, "idle")).toBe("idle");
   });
 
+  it("guarda y borra la actividad de Spotify por usuario", async () => {
+    const user = uid(5);
+    const activity = {
+      kind: "spotify" as const,
+      title: "Cancion",
+      artist: "Artista",
+      album: "Album",
+      albumArtUrl: null,
+      trackUrl: null,
+      isPlaying: true,
+      updatedAt: "2026-11-20T00:00:00.000Z",
+    };
+
+    expect(await store.readActivity(user)).toBeNull();
+    await store.writeActivity(user, activity);
+    expect(await store.readActivity(user)).toEqual(activity);
+    expect(await store.readActivities([user])).toEqual({ [user]: activity });
+
+    await store.writeActivity(user, null);
+    expect(await store.readActivity(user)).toBeNull();
+  });
+
+  it("swapPublishedActivity deduplica la firma y admite null", async () => {
+    const user = uid(6);
+    expect(await store.swapPublishedActivity(user, "firma")).toBeNull();
+    expect(await store.swapPublishedActivity(user, "firma")).toBe("firma");
+    expect(await store.swapPublishedActivity(user, null)).toBe("firma");
+    expect(await store.swapPublishedActivity(user, null)).toBeNull();
+  });
+
+  it("el lock de sondeo es exclusivo y respeta al duenio", async () => {
+    expect(await store.acquirePollLock("spotify-test", "a", 60000)).toBe(true);
+    expect(await store.acquirePollLock("spotify-test", "b", 60000)).toBe(false);
+    await store.releasePollLock("spotify-test", "b");
+    expect(await store.acquirePollLock("spotify-test", "b", 60000)).toBe(false);
+    await store.releasePollLock("spotify-test", "a");
+    expect(await store.acquirePollLock("spotify-test", "b", 60000)).toBe(true);
+    await store.releasePollLock("spotify-test", "b");
+  });
+
   it("ping responde", async () => {
     await expect(store.ping()).resolves.toBeUndefined();
   });
