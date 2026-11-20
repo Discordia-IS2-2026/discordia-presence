@@ -30,15 +30,49 @@ tokens y tokens inválidos con `unauthorized`.
 
 | Dirección | Evento | Payload | Respuesta |
 |---|---|---|---|
-| cliente → servidor | `presence:subscribe` | `{ userIds: string[] }` (1–500 UUIDs) | ack: `{ users: { [userId]: status } }` o `{ error }` |
+| cliente → servidor | `presence:subscribe` | `{ userIds: string[] }` (1–500 UUIDs) | ack: `{ users: { [userId]: status }, activities?: { [userId]: activity } }` o `{ error }` |
 | cliente → servidor | `presence:unsubscribe` | `{ userIds: string[] }` | ack vacío |
 | cliente → servidor | `presence:activity` | — (heartbeat, CA2) | — |
 | cliente → servidor | `presence:set-status` | `{ status: "auto" \| "dnd" \| "invisible" }` | ack: `{ status }` o `{ error }` |
 | servidor → cliente | `presence:changed` | `{ userId, status, occurredAt }` | — |
+| servidor → cliente | `presence:activity-changed` | `{ userId, activity: UserActivity \| null, occurredAt }` | — |
 
 Protocolo *snapshot + deltas*: el ack de `subscribe` es la verdad; después llegan
-solo los cambios, y sólo cuando el estado visible cambia. Al reconectar, el cliente debe
-volver a suscribirse (las rooms se pierden) y reenviar su elección manual si no es `auto`.
+solo los cambios, y sólo cuando el estado visible (o la actividad) cambia. Al
+reconectar, el cliente debe volver a suscribirse (las rooms se pierden) y reenviar
+su elección manual si no es `auto`.
+
+## Actividad ("escuchando ahora")
+
+`discordia-presence` consulta Spotify cada `SPOTIFY_POLL_INTERVAL_MS` (30 s) por
+los usuarios conectados con estado visible. Los tokens los entrega
+`discordia-users` (`/internal/spotify/tokens`); el refresco y el estado de la
+conexión siguen siendo responsabilidad de ese servicio. La actividad se guarda en
+Redis (`presence:spotify:{userId}`) con TTL corto.
+
+```ts
+interface SpotifyActivity {
+  kind: "spotify";
+  title: string;
+  artist: string | null;
+  album: string | null;
+  albumArtUrl: string | null;
+  trackUrl: string | null;
+  isPlaying: boolean;
+  updatedAt: string; // ISO 8601
+}
+```
+
+- Se muestra con `online`, `idle` y `dnd`; `invisible` y `offline` la ocultan
+  (el snapshot no la incluye y se emite `activity: null` si el usuario pasa a
+  invisible/offline).
+- Solo se emite un delta si cambia la canción o el estado de reproducción; el
+  mismo tema en dos sondeos no repite el evento.
+- Un lock en Redis hace que una sola instancia sondee Spotify por vuelta; todas
+  reparten los deltas con el redis-adapter.
+- Si Spotify responde `401`, se pide un token nuevo a users y se reintenta una
+  vez. Un `403` marca la conexión como `error`; `429` o fallas de red conservan
+  la última actividad (su TTL la hará expirar).
 
 Heartbeat: el cliente manda `presence:activity` como máximo cada 30 s mientras el
 usuario interactúa. El servidor decide la ausencia; el cliente sólo reporta actividad.
@@ -54,6 +88,10 @@ Ver `.env.example`. Obligatoria: `JWT_SECRET`. Relevantes:
 - `PRESENCE_SWEEP_INTERVAL_MS` (15000): cada cuánto se revisa quién superó el umbral.
 - `PRESENCE_MAX_SUBSCRIBE_IDS` (500): tope por suscripción.
 - `INTERNAL_SERVICE_TOKEN`: si se define, el handshake exige `x-internal-token`.
+- `USERS_SERVICE_URL`: base de `discordia-users` para los tokens de Spotify.
+- `SPOTIFY_ACTIVITY_ENABLED` (true): apaga el sondeo sin desplegar cambios.
+- `SPOTIFY_POLL_INTERVAL_MS` (30000), `SPOTIFY_ACTIVITY_TTL_SECONDS` (90),
+  `SPOTIFY_POLL_LOCK_TTL_MS` (60000).
 
 ## Desarrollo
 

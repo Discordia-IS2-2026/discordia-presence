@@ -29,5 +29,65 @@ export function visibleStatus(state: PresenceState): PresenceStatus {
   return state.idle ? "idle" : "online";
 }
 
+//Actividad enriquecida: por ahora, lo que el usuario escucha en Spotify.
+//Se muestra solo junto a un estado visible (online/idle/dnd), nunca en invisible/offline.
+export interface SpotifyActivity {
+  kind: "spotify";
+  title: string;
+  artist: string | null;
+  album: string | null;
+  albumArtUrl: string | null;
+  trackUrl: string | null;
+  isPlaying: boolean;
+  //Se actualiza en cada sondeo aunque la cancion no cambie; no forma parte de la
+  //firma que decide si hay que emitir un delta (ver activitySignature).
+  updatedAt: string;
+}
+
+export type UserActivity = SpotifyActivity;
+
+//Firma estable: dos sondeos de la misma cancion no generan un delta nuevo.
+export function activitySignature(activity: UserActivity): string {
+  return JSON.stringify([
+    activity.kind,
+    activity.title,
+    activity.artist,
+    activity.album,
+    activity.albumArtUrl,
+    activity.trackUrl,
+    activity.isPlaying,
+  ]);
+}
+
+//Valida lo que vino de Redis (pudo quedar de una version anterior o corrupto).
+export function parseActivity(raw: string | null): UserActivity | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as Partial<UserActivity> | null;
+    if (!value || typeof value !== "object") return null;
+    if (value.kind !== "spotify") return null;
+    if (typeof value.title !== "string" || value.title === "") return null;
+    const optional = (field: unknown) => (typeof field === "string" ? field : null);
+    return {
+      kind: "spotify",
+      title: value.title,
+      artist: optional(value.artist),
+      album: optional(value.album),
+      albumArtUrl: optional(value.albumArtUrl),
+      trackUrl: optional(value.trackUrl),
+      isPlaying: value.isPlaying === true,
+      updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : new Date(0).toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+//La actividad solo se muestra a los demas si el estado visible no es offline
+//(offline incluye "sin conexiones" e "invisible").
+export function showsActivity(status: PresenceStatus): boolean {
+  return status !== "offline";
+}
+
 //Room de Socket.IO con los suscriptores que miran la presencia de un usuario.
 export const watchRoom = (userId: string) => `presence:watch:${userId}`;

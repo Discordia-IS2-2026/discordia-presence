@@ -1,6 +1,6 @@
 import { createClient, RedisClientType } from "redis";
 import { config } from "./config";
-import { ManualChoice, PresenceState } from "./domain";
+import { ManualChoice, parseActivity, PresenceState, UserActivity } from "./domain";
 
 // Estado efimero de presencia. NO es la fuente de verdad de la conexion (esa es
 // el socket); guarda lo necesario para calcular el estado visible de cada usuario,
@@ -24,6 +24,15 @@ export interface PresenceStore {
   //Guarda el ultimo estado publicado y devuelve el anterior (null si no habia).
   //Atomico: solo quien ve un cambio real emite el delta.
   swapPublished(userId: string, status: string): Promise<string | null>;
+  //Actividad actual (Spotify). El TTL lo renueva cada sondeo.
+  writeActivity(userId: string, activity: UserActivity | null): Promise<void>;
+  readActivity(userId: string): Promise<UserActivity | null>;
+  readActivities(userIds: string[]): Promise<Record<string, UserActivity | null>>;
+  //Igual que swapPublished, para la firma de la actividad (null = sin actividad).
+  swapPublishedActivity(userId: string, signature: string | null): Promise<string | null>;
+  //Lock distribuido: solo una instancia sondea Spotify en cada vuelta.
+  acquirePollLock(name: string, owner: string, ttlMs: number): Promise<boolean>;
+  releasePollLock(name: string, owner: string): Promise<void>;
   ping(): Promise<void>;
   close(): Promise<void>;
 }
@@ -34,6 +43,9 @@ const keys = {
   idle: (userId: string) => `presence:idle:${userId}`,
   manual: (userId: string) => `presence:manual:${userId}`,
   published: (userId: string) => `presence:published:${userId}`,
+  spotify: (userId: string) => `presence:spotify:${userId}`,
+  activityPublished: (userId: string) => `presence:activity-published:${userId}`,
+  lock: (name: string) => `presence:lock:${name}`,
   active: "presence:active",
 };
 
@@ -55,8 +67,16 @@ end
 return 0`;
 // Lee el ultimo publicado y lo reemplaza, en una sola operacion.
 const SWAP_PUBLISHED = `local prev = redis.call('get', KEYS[1]) redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2]) return prev or ''`;
+// Igual, pero con null borra la clave (la actividad dejo de existir).
+const SWAP_ACTIVITY_PUBLISHED = `
+local prev = redis.call('get', KEYS[1])
+if ARGV[1] == '' then redis.call('del', KEYS[1]) else redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2]) end
+return prev or ''`;
+const ACQUIRE_LOCK = `if redis.call('set', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then return 1 end return 0`;
+const RELEASE_LOCK = `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0`;
 
 const ttl = () => String(config.presence.keyTtlSeconds);
+const activityTtl = () => String(config.spotify.activityTtlSeconds);
 
 export class RedisPresenceStore implements PresenceStore {
   private readonly client: RedisClientType;
@@ -149,6 +169,53 @@ export class RedisPresenceStore implements PresenceStore {
     return typeof prev === "string" && prev !== "" ? prev : null;
   }
 
+  async writeActivity(userId: string, activity: UserActivity | null) {
+    const client = await this.ready();
+    if (activity === null) {
+      await client.del(keys.spotify(userId));
+      return;
+    }
+    await client.set(keys.spotify(userId), JSON.stringify(activity), { EX: config.spotify.activityTtlSeconds });
+  }
+
+  async readActivity(userId: string) {
+    const raw = await (await this.ready()).get(keys.spotify(userId));
+    return parseActivity(typeof raw === "string" ? raw : null);
+  }
+
+  async readActivities(userIds: string[]) {
+    if (userIds.length === 0) return {};
+    const raw = await (await this.ready()).mGet(userIds.map(keys.spotify));
+    const activities: Record<string, UserActivity | null> = {};
+    userIds.forEach((id, index) => {
+      activities[id] = parseActivity(raw[index] ?? null);
+    });
+    return activities;
+  }
+
+  async swapPublishedActivity(userId: string, signature: string | null) {
+    const prev = await (await this.ready()).eval(SWAP_ACTIVITY_PUBLISHED, {
+      keys: [keys.activityPublished(userId)],
+      arguments: [signature ?? "", ttl()],
+    });
+    return typeof prev === "string" && prev !== "" ? prev : null;
+  }
+
+  async acquirePollLock(name: string, owner: string, ttlMs: number) {
+    const result = await (await this.ready()).eval(ACQUIRE_LOCK, {
+      keys: [keys.lock(name)],
+      arguments: [owner, String(ttlMs)],
+    });
+    return Number(result) === 1;
+  }
+
+  async releasePollLock(name: string, owner: string) {
+    await (await this.ready()).eval(RELEASE_LOCK, {
+      keys: [keys.lock(name)],
+      arguments: [owner],
+    });
+  }
+
   async ping() {
     await (await this.ready()).ping();
   }
@@ -165,6 +232,9 @@ export class InMemoryPresenceStore implements PresenceStore {
   private readonly idle = new Set<string>();
   private readonly manual = new Map<string, ManualChoice>();
   private readonly published = new Map<string, string>();
+  private readonly activities = new Map<string, UserActivity>();
+  private readonly activityPublished = new Map<string, string>();
+  private readonly locks = new Map<string, { owner: string; expiresAt: number }>();
   private readonly active = new Set<string>();
 
   async connect(userId: string) {
@@ -228,6 +298,39 @@ export class InMemoryPresenceStore implements PresenceStore {
     const prev = this.published.get(userId) ?? null;
     this.published.set(userId, status);
     return prev;
+  }
+
+  async writeActivity(userId: string, activity: UserActivity | null) {
+    if (activity === null) this.activities.delete(userId);
+    else this.activities.set(userId, activity);
+  }
+
+  async readActivity(userId: string) {
+    return this.activities.get(userId) ?? null;
+  }
+
+  async readActivities(userIds: string[]) {
+    const activities: Record<string, UserActivity | null> = {};
+    for (const id of userIds) activities[id] = this.activities.get(id) ?? null;
+    return activities;
+  }
+
+  async swapPublishedActivity(userId: string, signature: string | null) {
+    const prev = this.activityPublished.get(userId) ?? null;
+    if (signature === null) this.activityPublished.delete(userId);
+    else this.activityPublished.set(userId, signature);
+    return prev;
+  }
+
+  async acquirePollLock(name: string, owner: string, ttlMs: number) {
+    const current = this.locks.get(name);
+    if (current && current.expiresAt > Date.now()) return false;
+    this.locks.set(name, { owner, expiresAt: Date.now() + ttlMs });
+    return true;
+  }
+
+  async releasePollLock(name: string, owner: string) {
+    if (this.locks.get(name)?.owner === owner) this.locks.delete(name);
   }
 
   async ping() {
