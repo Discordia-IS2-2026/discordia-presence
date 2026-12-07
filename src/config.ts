@@ -40,4 +40,26 @@ export const config = {
     //Cada cuanto el sweeper revisa quien superó el umbral.
     sweepIntervalMs: Number(process.env.PRESENCE_SWEEP_INTERVAL_MS ?? 15000),
   },
+
+  //Actividad "escuchando ahora": el servicio consulta Spotify en nombre de los
+  //usuarios conectados. Los tokens los entrega discordia-users (/internal/spotify).
+  spotify: {
+    //Se puede apagar sin desplegar nada (p. ej. si Spotify no esta configurado).
+    activityEnabled: process.env.SPOTIFY_ACTIVITY_ENABLED !== "false",
+    //Cada cuanto se consulta la cancion actual (Spotify recomienda no abusar).
+    pollIntervalMs: Number(process.env.SPOTIFY_POLL_INTERVAL_MS ?? 30000),
+    //TTL de la actividad en Redis: si el sondeo deja de correr (o Spotify falla),
+    //la actividad desaparece sola en vez de quedar pegada para siempre.
+    activityTtlSeconds: Number(process.env.SPOTIFY_ACTIVITY_TTL_SECONDS ?? 90),
+    //El sondeo va en una sola instancia: lock en Redis para no duplicar llamadas.
+    pollLockTtlMs: Number(process.env.SPOTIFY_POLL_LOCK_TTL_MS ?? 60000),
+    //Tope del endpoint interno de tokens de discordia-users.
+    batchSize: 100,
+    apiBaseUrl: (process.env.SPOTIFY_API_BASE_URL ?? "https://api.spotify.com").replace(/\/$/, ""),
+    requestTimeoutMs: Number(process.env.SPOTIFY_REQUEST_TIMEOUT_MS ?? 5000),
+  },
+
+  //discordia-users: entrega los access tokens de Spotify y guarda el estado de
+  //la conexion. Solo se llama desde esta red interna.
+  usersServiceUrl: (process.env.USERS_SERVICE_URL ?? "http://localhost:8000").replace(/\/$/, ""),
 };

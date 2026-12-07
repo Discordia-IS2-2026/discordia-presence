@@ -6,6 +6,9 @@ import { loggerFor } from "./logger";
 import type { ReadinessCheck } from "./health";
 import { PresenceSocket } from "./presence-socket";
 import { RedisPresenceStore } from "./presence-store";
+import { SpotifyActivityPoller } from "./spotify-poller";
+import { HttpSpotifyClient } from "./spotify";
+import { HttpUsersClient } from "./users-client";
 
 const log = loggerFor("composition");
 
@@ -14,6 +17,14 @@ const log = loggerFor("composition");
 export function buildRuntime() {
   const store = new RedisPresenceStore();
   const presenceSocket = new PresenceSocket(store);
+  const poller = config.spotify.activityEnabled
+    ? new SpotifyActivityPoller({
+        store,
+        users: new HttpUsersClient(),
+        spotify: new HttpSpotifyClient(),
+        onActivity: (userId, activity) => presenceSocket.publishActivity(userId, activity),
+      })
+    : null;
   let adapterClients: AdapterClients | null = null;
 
   const readiness: ReadinessCheck[] = [{ name: "redis", check: () => store.ping() }];
@@ -29,12 +40,14 @@ export function buildRuntime() {
       await presenceSocket.attach(server);
     }
     presenceSocket.startIdleSweeper(config.presence.sweepIntervalMs);
+    poller?.start();
   };
 
   return {
     readiness,
     attachSocket,
     close: async () => {
+      await poller?.close();
       await presenceSocket.close();
       await adapterClients?.close();
       await store.close();

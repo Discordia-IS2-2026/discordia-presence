@@ -216,6 +216,17 @@ const activity = (c: Socket) => c.emit("presence:activity");
 const setStatus = (c: Socket, status: unknown) => new Promise<unknown>((res) => c.emit("presence:set-status", { status }, res));
 const waitForChange = (c: Socket) => new Promise<Record<string, unknown>>((res) => c.once("presence:changed", res));
 
+const TRACK = {
+  kind: "spotify" as const,
+  title: "Canción",
+  artist: "Artista",
+  album: "Álbum",
+  albumArtUrl: "https://i.scdn.co/image/abc",
+  trackUrl: "https://open.spotify.com/track/abc",
+  isPlaying: true,
+  updatedAt: "2026-11-20T00:00:00.000Z",
+};
+
 describe("CA2: ausente automatico por inactividad", () => {
   it("tras el umbral sin actividad, el sweeper pasa al usuario a ausente y lo propaga", async () => {
     const alice = client();
@@ -378,5 +389,104 @@ describe("CA3: estado manual (no molestar / invisible)", () => {
     await connected(bob);
     expect(await setStatus(bob, "idle")).toEqual({ error: "status inválido" });
     expect(await setStatus(bob, undefined)).toEqual({ error: "status inválido" });
+  });
+});
+
+describe("Actividad de Spotify", () => {
+  const nextActivity = (c: Socket) =>
+    new Promise<Record<string, unknown>>((res) => c.once("presence:activity-changed", res));
+
+  async function withActivity(userId: string, value: typeof TRACK | null) {
+    await store.writeActivity(userId, value);
+    await presence.publishActivity(userId, value);
+  }
+
+  it("el snapshot incluye la actividad de un usuario visible", async () => {
+    const bob = client({ token: token(BOB) });
+    await connected(bob);
+    await withActivity(BOB, TRACK);
+
+    const alice = client();
+    await connected(alice);
+    const ack = (await subscribe(alice, [BOB])) as SubscribeAck;
+
+    expect(ack.activities).toEqual({ [BOB]: TRACK });
+  });
+
+  it("quien esta suscripto recibe presence:activity-changed al empezar a escuchar", async () => {
+    const alice = client();
+    await connected(alice);
+    await subscribe(alice, [BOB]);
+    const bob = client({ token: token(BOB) });
+    await connected(bob);
+    await settle();
+
+    const changed = nextActivity(alice);
+    await withActivity(BOB, TRACK);
+
+    expect(await changed).toMatchObject({ userId: BOB, activity: TRACK });
+  });
+
+  it("no repite el delta si la misma cancion se vuelve a publicar", async () => {
+    const alice = client();
+    await connected(alice);
+    await subscribe(alice, [BOB]);
+    const bob = client({ token: token(BOB) });
+    await connected(bob);
+    await withActivity(BOB, TRACK);
+    await settle();
+
+    const got = jest.fn();
+    alice.on("presence:activity-changed", got);
+    await withActivity(BOB, { ...TRACK, updatedAt: "2026-11-20T00:00:30.000Z" });
+    await settle();
+
+    expect(got).not.toHaveBeenCalled();
+  });
+
+  it("al dejar de escuchar emite activity null", async () => {
+    const alice = client();
+    await connected(alice);
+    await subscribe(alice, [BOB]);
+    const bob = client({ token: token(BOB) });
+    await connected(bob);
+    await withActivity(BOB, TRACK);
+    await settle();
+
+    const stopped = nextActivity(alice);
+    await withActivity(BOB, null);
+
+    expect(await stopped).toMatchObject({ userId: BOB, activity: null });
+  });
+
+  it("invisible oculta la actividad y volver a online la muestra de nuevo", async () => {
+    const alice = client();
+    await connected(alice);
+    await subscribe(alice, [BOB]);
+    const bob = client({ token: token(BOB) });
+    await connected(bob);
+    await withActivity(BOB, TRACK);
+    await settle();
+
+    const hidden = nextActivity(alice);
+    await setStatus(bob, "invisible");
+    expect(await hidden).toMatchObject({ userId: BOB, activity: null });
+
+    const shown = nextActivity(alice);
+    await setStatus(bob, "auto");
+    expect(await shown).toMatchObject({ userId: BOB, activity: TRACK });
+  });
+
+  it("el snapshot no incluye actividad de un usuario invisible u offline", async () => {
+    const bob = client({ token: token(BOB) });
+    await connected(bob);
+    await setStatus(bob, "invisible");
+    await store.writeActivity(BOB, TRACK);
+
+    const alice = client();
+    await connected(alice);
+    const ack = (await subscribe(alice, [BOB, CAROL])) as SubscribeAck;
+
+    expect(ack.activities).toEqual({});
   });
 });
